@@ -196,6 +196,7 @@ def run_refresh(payload):
         status = {"ok": True, "at": dt.datetime.utcnow().isoformat() + "Z",
                   "as_of": as_of or "(default today-1)",
                   "bytes": os.path.getsize(PAYLOAD_PATH),
+                  "season": next((l for l in proc.stdout.splitlines() if l.startswith("Season:")), None),
                   "agg_stdout_tail": proc.stdout.strip().splitlines()[-3:]}
         with open(STATUS_PATH, "w") as f:
             json.dump(status, f)
