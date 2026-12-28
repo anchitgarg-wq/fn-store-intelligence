@@ -904,17 +904,34 @@ def round2(x):
         return round(float(x),2)
     except: return None
 
-CURRENT_SEASON = 'AUTUMN 2026'
 def _season_norm(s):
-    """Normalise an ERP season string for comparison.
-
-    Exact equality silently produced an empty current-season set whenever the feed's
-    spelling drifted - 'AUTUMN/2026', 'Autumn  2026' and 'autumn 2026' are the same
-    season and must all match."""
+    """'AUTUMN/2026', 'Autumn  2026' and 'autumn 2026' are one season."""
     return ' '.join(str(s or '').upper().replace('/', ' ').replace('-', ' ').split())
-_CUR_SEASON_N = _season_norm(CURRENT_SEASON)
+def season_half(s):
+    """Season in the names SM uses: Spring + Summer = SS, Autumn + Winter = AW ('AW26').
+    None for ALL SEASON and anything undated.
+
+    Source is the inventory file's own label. FN_Color_Code_Master has a Season tab, but on
+    27 Dec 2026 it did not hold items worth more than half of December's sales."""
+    import re as _re
+    m = _re.match(r'^(SPRING|SUMMER|AUTUMN|FALL|WINTER) (20)?(\d\d)\b', _season_norm(s))
+    return None if not m else ('SS' if m.group(1) in ('SPRING', 'SUMMER') else 'AW') + m.group(3)
+def _half_rank(h): return (int(h[2:]), h[:2] == 'AW')
+# Seasons holding at least 1% of the stock, newest first: the top two are the page's buttons,
+# the top four get a Season Mix row. They roll forward by themselves; the 1% stops a handful
+# of early samples pushing a live season off.
+_hs = pd.to_numeric(inv['Inventory Qty'], errors='coerce').fillna(0).clip(lower=0).groupby(inv['Season'].map(season_half)).sum()
+_live = sorted([h for h in _hs.index if _hs[h] >= 0.01 * _hs.sum()], key=_half_rank, reverse=True)
+SEASON_BUTTONS = _live[:2]
+_SEASON_ORDER = _live[:4] + ['Older']
+print('Season: buttons=%s mix=%s | units %s' % (SEASON_BUTTONS, _SEASON_ORDER, {h: int(_hs[h]) for h in _live}))
+if not SEASON_BUTTONS:
+    print('!! WARNING: no dated season in the inventory file - the season filter will be empty.')
 def is_current_season(s):
-    return _season_norm(s).startswith(_CUR_SEASON_N)
+    return bool(SEASON_BUTTONS) and season_half(s) == SEASON_BUTTONS[0]
+def _season_bucket(s):
+    h = season_half(s)
+    return h if h in _SEASON_ORDER else 'Older'
 RECENT_DAYS = 30
 recent_cutoff = AS_OF - dt.timedelta(days=RECENT_DAYS)
 
@@ -944,7 +961,7 @@ def item_row(r, country=None):
     def asp(a,q): return round2(a/q) if q else None
     return {
         'key':r['Key'],'desc':name,'group':r['Group'],'dept':r['Dept'],'cls':r['Cls'],
-        'season':r['Season'],'cur_season':bool(is_current_season(r['Season'])),
+        'season':r['Season'],'sb':season_half(r['Season']),'cur_season':is_current_season(r['Season']),
         'gm':round2(gm),'fpmd':fpmd,'recent':recent,
         'inv_qty':round2(r['InvQty']),'stock_cost':round2(r['StockCost']),
         'img':r['Image'] if pd.notna(r['Image']) else None,
@@ -994,37 +1011,48 @@ def xcat_item_rows(loc=None, country=None):
     return out
 
 def candidate_items(sub, country=None):
-    """Trim to items that could appear in a top/bottom-10 under any filter combo.
-    For each Group (the finest seller filter), keep the top 15 + bottom 15 by YTD sales,
-    plus top/bottom by inventory cost for dead-stock bottom lists. Union across periods
-    is approximated by YTD ranking (most inclusive). Guarantees correct top/bottom-10
-    for any Season/Group/Dept/FP-MD combination because dept⊂group and season/fpmd only
-    shrink the set."""
-    keep_idx=set()
-    work=sub.copy()
-    work['_sales']=work[['YestAmt','WTDamt','MTDamt','YTDamt']].max(axis=1)
-    # ALWAYS retain any item that sold in a SHORT period (yesterday / WTD). These are the
-    # periods where concentrated single-period sales were getting trimmed out by the
-    # cross-period max ranking, which made the "Yesterday" top-seller list drop real
-    # sellers. Short-period seller sets are tiny (a day/week of distinct sellers per store),
-    # so payload size stays small. MTD/YTD have many sellers and the per-group/dept top-N
-    # ranking below already guarantees their top-10, so we do NOT bulk-retain those.
-    for qcol in ['YestQty','WTDqty']:
-        if qcol in work.columns:
-            keep_idx.update(work.index[work[qcol].fillna(0)>0])
-    for grp, gsub in work.groupby('Group'):
-        # top sellers in group (by best period sales)
-        keep_idx.update(gsub.sort_values('_sales',ascending=False).head(20).index)
-        # bottom: lowest sellers with stock + highest-stock-cost zero sellers
-        sold=gsub[gsub['YTDqty']>0]
-        zero=gsub[gsub['YTDqty']<=0]
-        keep_idx.update(sold.sort_values('_sales',ascending=True).head(20).index)
-        keep_idx.update(zero.sort_values('StockCost',ascending=False).head(20).index)
-        # also ensure dept-level coverage: top/bottom per dept
-        for dept, dsub in gsub.groupby('Dept'):
-            keep_idx.update(dsub.sort_values('_sales',ascending=False).head(12).index)
-            keep_idx.update(dsub.sort_values('_sales',ascending=True).head(12).index)
-    return item_list(sub.loc[sorted(keep_idx)], country=country)
+    """Trim to the items the seller cards can show, exactly: for every Season / Margin / Group /
+    Dept choice and every period, the page's own top 10 (by revenue and by quantity) and bottom
+    10. Mirrors rankTop() and rankBottom() in the page - change them together.
+
+    This replaced a cut ranked on each item's best period, which is nearly always YTD, so the
+    MTD top 10 silently lost real sellers. Everything sold yesterday or this week is kept."""
+    n = len(sub)
+    if not n: return []
+    z = lambda c: np.nan_to_num(pd.to_numeric(sub[c], errors='coerce').to_numpy(dtype=float)) if c in sub.columns else np.zeros(n)
+    keep = (z('YestQty') > 0) | (z('WTDqty') > 0)
+    gm = np.full(n, np.nan)                                # FP/MD as item_row() decides it
+    for a, c, q in [('YTDamt','YTDcost','YTDqty'),('MTDamt','MTDcost','MTDqty'),('WTDamt','WTDcost','WTDqty')]:
+        ok = (z(q) > 0) & (z(a) > 0)
+        gm[ok] = (z(a)[ok] - z(c)[ok]) / z(a)[ok] * 100
+    def _tag(k, x):
+        t = fpmd_for(cc2fpmd_cty, k, country, all_countries=(country is None))
+        return t if t in ('FP','MD') else ('' if x != x else ('FP' if x >= 75 else 'MD'))
+    fp = np.array([_tag(k, x) for k, x in zip(sub['Key'], gm)], dtype=object)
+    pool = ~(pd.to_datetime(sub['LastRecv'], errors='coerce').dt.normalize() > pd.Timestamp(recent_cutoff)).to_numpy()
+    held = [np.round(z('StockCost'), 2), np.round(z('InvQty'), 2)]     # by quantity where cost is hidden
+    orders = []                                            # row positions, best first
+    for a, q in [('YestAmt','YestQty'),('WTDamt','WTDqty'),('MTDamt','MTDqty'),('YTDamt','YTDqty')]:
+        amt, qty = np.round(z(a), 2), np.round(z(q), 2); sold = qty > 0
+        for by in (amt, qty):
+            ix = np.flatnonzero(sold); orders.append(ix[np.argsort(-by[ix], kind='stable')])
+        for by in held:                                    # bottom: unsold by stock held, then the smallest sellers
+            z0 = np.flatnonzero(pool & ~sold); s0 = np.flatnonzero(pool & sold)
+            orders.append(np.concatenate([z0[np.argsort(-by[z0], kind='stable')], s0[np.argsort(amt[s0], kind='stable')]]))
+    grp = sub['Group'].astype(str).to_numpy(); dep = sub['Dept'].astype(str).to_numpy()
+    cats = [np.ones(n, bool)]
+    for g_ in set(grp):
+        cats.append(grp == g_)
+        cats += [(grp == g_) & (dep == d_) for d_ in set(dep[grp == g_])]
+    sea = np.array([season_half(s_) or '' for s_ in sub['Season']], dtype=object)
+    seas = [np.ones(n, bool)] + [sea == s_ for s_ in SEASON_BUTTONS]
+    for c_ in cats:
+        for s_ in seas:
+            for f_ in (None, 'FP', 'MD'):
+                m_ = c_ & s_ if f_ is None else c_ & s_ & (fp == f_)
+                if not m_.any(): continue
+                for o_ in orders: keep[o_[np.flatnonzero(m_[o_])[:10]]] = True
+    return item_list(sub[keep], country=country)
 
 import re
 def strip_size(desc, k):
@@ -1121,35 +1149,7 @@ def in_transit(df):
             for _,r in it.iterrows()]
 
 # ---------------- inventory snapshot (FP/MD mix, season mix, style counts, size avail) ----------------
-# Season bucketing: named current/recent seasons kept; everything else -> "Older".
-# Roll these forward each season. Autumn 2026 was absent, so every unit of the CURRENT
-# season was being bucketed as "Older" in the Inventory Snapshot - a visibly wrong number
-# with no error. The audit printed at build time now makes a missing bucket announce itself.
-_SEASON_KEEP = [('AUTUMN 2026','Autumn 2026'),('WINTER 2026','Winter 2026'),
-                ('SPRING 2026','Spring 2026'),('SUMMER 2026','Summer 2026')]
-def _season_bucket(s):
-    u=_season_norm(s)
-    for k,lab in _SEASON_KEEP:
-        if _season_norm(k) in u: return lab
-    return 'Older'
-_SEASON_ORDER = ['Autumn 2026','Winter 2026','Spring 2026','Summer 2026','Older']
-
-def _season_audit(series, where=''):
-    """Print what the season buckets actually caught. A season that stops matching is
-    otherwise invisible: the stock just moves quietly into 'Older'."""
-    try:
-        vals = [str(x) for x in series.dropna().unique()]
-        cur  = [v for v in vals if is_current_season(v)]
-        older= [v for v in vals if _season_bucket(v) == 'Older']
-        print('Season audit%s: CURRENT_SEASON=%r matched %d of %d distinct season values'
-              % (where, CURRENT_SEASON, len(cur), len(vals)))
-        if not cur:
-            print('!! CURRENT_SEASON matched NO rows - check the spelling in the feed.')
-            print('!! season values present: %s' % sorted(vals)[:25])
-        if older:
-            print('   bucketed as Older (%d): %s' % (len(older), sorted(older)[:15]))
-    except Exception as _sx:
-        print('Season audit skipped:', repr(_sx))
+# Season bucketing: see season_half() / _season_bucket() above.
 
 # Size-set completeness threshold: a color code counts as a "full set" when it has at least
 # this many DISTINCT in-stock sizes; fewer (1..N-1) is "broken". Tune here if the apparel
@@ -1192,8 +1192,6 @@ def inventory_snapshot(df, country=None):
             _cc_tag_cache[cc] = fpmd_for(cc2fpmd_cty, cc, country, all_countries=_all_ctry)
         return _cc_tag_cache[cc]
     sub['_sb'] = sub['Season'].map(_season_bucket)
-    if not globals().get('_SEASON_AUDITED'):
-        _season_audit(sub['Season']); globals()['_SEASON_AUDITED']=True
     qcol = pd.to_numeric(sub['Inventory Qty'],errors='coerce').fillna(0)
     vcol = pd.to_numeric(sub['Inventory Value'],errors='coerce').fillna(0)
     sub['_q']=qcol; sub['_v']=vcol
@@ -2429,6 +2427,8 @@ summary={'meta':{'as_of':AS_OF.isoformat(),'days_elapsed_week':DAYS_ELAPSED,
                  # Complete weeks/months the KPI tiles can switch to. The global 'periods'
                  # above is unchanged: sales, stock and ecom still follow it.
                  'kpi_periods':KPI_PERIOD_OPTIONS,
+                 # Season buttons, newest first; each item carries the same name as 'sb'.
+                 'season_buttons':SEASON_BUTTONS,
                  'note_wtd':'WTD revenue is week-to-date; store rank still ranks WTD by units.',
                  'kpi_diag':KPI_DIAG},
          'filters':filters,'country_rank':country_rank,'store_rank':store_rank,
