@@ -598,6 +598,50 @@ inv = num(inv, ['Unit Cost','Net Sales Amt (WTD)','Net Sales Qty (WTD)','Cost Am
                 'Inventory Qty','Inventory Value','In Transit Qty'])
 inv['StockCost'] = inv['Unit Cost'] * inv['Inventory Qty']
 
+# ---------------- season ----------------
+def _season_norm(s):
+    """'AUTUMN/2026', 'Autumn  2026' and 'autumn 2026' are one season."""
+    return ' '.join(str(s or '').upper().replace('/', ' ').replace('-', ' ').split())
+def season_half(s):
+    """Season in the names SM uses: Spring + Summer = SS, Autumn + Winter = AW ('AW26').
+    None for ALL SEASON and anything undated."""
+    import re as _re
+    m = _re.match(r'^(SPRING|SUMMER|AUTUMN|FALL|WINTER) (20)?(\d\d)\b', _season_norm(s))
+    if m: return ('SS' if m.group(1) in ('SPRING', 'SUMMER') else 'AW') + m.group(3)
+    m = _re.match(r'^(SS|AW) ?(20)?(\d\d)$', _season_norm(s))       # already in short form
+    return m.group(1) + m.group(3) if m else None
+def _half_rank(h): return (int(h[2:]), h[:2] == 'AW')
+
+# The Season tab of FN_Color_Code_Master (Barcode, SEASON) decides (Anchit, 28 Dec 2026). The
+# inventory file's own label is a delivery label and disagrees on some items: it calls part of
+# the Summer 2026 buy AUTUMN 2026. It is used only for a barcode the tab does not hold yet.
+# Where the sizes of one style-colour carry different seasons, the latest wins, as on SM.
+def _apply_season_tab():
+    import re as _re
+    x = pd.ExcelFile(_CCM)
+    sn = next((n for n in x.sheet_names if n.strip().lower() == 'season'), None)
+    if sn is None: return 'inventory file (no Season tab)'
+    t = x.parse(sn, dtype=str).dropna(how='all'); t.columns = [str(c).strip().lower() for c in t.columns]
+    bc = next(c for c in t.columns if 'barcode' in c); sc = next(c for c in t.columns if 'season' in c)
+    norm = lambda v: _re.sub(r'^0+(?=\d)', '', _re.sub(r'\.0+$', '', str(v).strip()))
+    t = t.dropna(subset=[bc, sc])
+    tab = {norm(b): str(v).strip() for b, v in zip(t[bc], t[sc])}
+    got = inv['Item Barcode'].map({b: tab.get(norm(b)) for b in inv['Item Barcode'].dropna().unique()})
+    units = pd.to_numeric(inv['Inventory Qty'], errors='coerce').fillna(0).clip(lower=0)
+    miss = got.isna() & (units > 0)
+    s_ = got.fillna(inv['Season'])
+    best = {}
+    for k, v in set(zip(inv['Key'], s_)):
+        h = season_half(v)
+        if h and (k not in best or _half_rank(h) > _half_rank(best[k])): best[k] = h
+    inv['Season'] = inv['Key'].map(best).fillna(s_)
+    return 'Season tab | in stock but not in the tab: %d barcodes, %d units (inventory label used)' % (
+        inv.loc[miss, 'Item Barcode'].nunique(), int(units[miss].sum()))
+try:
+    SEASON_SOURCE = _apply_season_tab()
+except Exception as _sx:
+    SEASON_SOURCE = 'inventory file (Season tab failed: %r)' % _sx
+
 # ---------------- yesterday snapshot ----------------
 yd = pd.read_excel(DATEWISE_FILE, dtype={'Item Barcode':str})
 if 'Store Brand' in yd.columns:
@@ -904,19 +948,6 @@ def round2(x):
         return round(float(x),2)
     except: return None
 
-def _season_norm(s):
-    """'AUTUMN/2026', 'Autumn  2026' and 'autumn 2026' are one season."""
-    return ' '.join(str(s or '').upper().replace('/', ' ').replace('-', ' ').split())
-def season_half(s):
-    """Season in the names SM uses: Spring + Summer = SS, Autumn + Winter = AW ('AW26').
-    None for ALL SEASON and anything undated.
-
-    Source is the inventory file's own label. FN_Color_Code_Master has a Season tab, but on
-    27 Dec 2026 it did not hold items worth more than half of December's sales."""
-    import re as _re
-    m = _re.match(r'^(SPRING|SUMMER|AUTUMN|FALL|WINTER) (20)?(\d\d)\b', _season_norm(s))
-    return None if not m else ('SS' if m.group(1) in ('SPRING', 'SUMMER') else 'AW') + m.group(3)
-def _half_rank(h): return (int(h[2:]), h[:2] == 'AW')
 # Seasons holding at least 1% of the stock, newest first: the top two are the page's buttons,
 # the top four get a Season Mix row. They roll forward by themselves; the 1% stops a handful
 # of early samples pushing a live season off.
@@ -924,7 +955,7 @@ _hs = pd.to_numeric(inv['Inventory Qty'], errors='coerce').fillna(0).clip(lower=
 _live = sorted([h for h in _hs.index if _hs[h] >= 0.01 * _hs.sum()], key=_half_rank, reverse=True)
 SEASON_BUTTONS = _live[:2]
 _SEASON_ORDER = _live[:4] + ['Older']
-print('Season: buttons=%s mix=%s | units %s' % (SEASON_BUTTONS, _SEASON_ORDER, {h: int(_hs[h]) for h in _live}))
+print('Season: buttons=%s | units %s | source: %s' % (SEASON_BUTTONS, {h: int(_hs[h]) for h in _live}, SEASON_SOURCE))
 if not SEASON_BUTTONS:
     print('!! WARNING: no dated season in the inventory file - the season filter will be empty.')
 def is_current_season(s):
